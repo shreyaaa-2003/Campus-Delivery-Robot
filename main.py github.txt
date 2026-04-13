@@ -1,0 +1,255 @@
+import RPi.GPIO as GPIO
+import time
+import cv2
+from mfrc522 import SimpleMFRC522
+
+# =========================
+# GPIO SETUP
+# =========================
+GPIO.setmode(GPIO.BCM)
+GPIO.setwarnings(False)
+
+# Motor driver pins
+IN1 = 17
+IN2 = 27
+IN3 = 22
+IN4 = 23
+ENA = 18
+ENB = 19
+
+# Ultrasonic sensor pins
+TRIG = 5
+ECHO = 6
+
+# Servo pin
+SERVO_PIN = 24
+
+# Setup motor pins
+GPIO.setup(IN1, GPIO.OUT)
+GPIO.setup(IN2, GPIO.OUT)
+GPIO.setup(IN3, GPIO.OUT)
+GPIO.setup(IN4, GPIO.OUT)
+GPIO.setup(ENA, GPIO.OUT)
+GPIO.setup(ENB, GPIO.OUT)
+
+# Setup ultrasonic pins
+GPIO.setup(TRIG, GPIO.OUT)
+GPIO.setup(ECHO, GPIO.IN)
+
+# Setup servo pin
+GPIO.setup(SERVO_PIN, GPIO.OUT)
+
+# PWM setup
+motor_pwm_a = GPIO.PWM(ENA, 1000)
+motor_pwm_b = GPIO.PWM(ENB, 1000)
+motor_pwm_a.start(70)
+motor_pwm_b.start(70)
+
+servo = GPIO.PWM(SERVO_PIN, 50)
+servo.start(0)
+
+# RFID reader
+reader = SimpleMFRC522()
+
+AUTHORIZED_TAG = "123456789"  # Replace with your RFID tag value
+
+
+# =========================
+# MOTOR FUNCTIONS
+# =========================
+def stop():
+    GPIO.output(IN1, 0)
+    GPIO.output(IN2, 0)
+    GPIO.output(IN3, 0)
+    GPIO.output(IN4, 0)
+
+def forward():
+    GPIO.output(IN1, 1)
+    GPIO.output(IN2, 0)
+    GPIO.output(IN3, 1)
+    GPIO.output(IN4, 0)
+
+def backward():
+    GPIO.output(IN1, 0)
+    GPIO.output(IN2, 1)
+    GPIO.output(IN3, 0)
+    GPIO.output(IN4, 1)
+
+def left():
+    GPIO.output(IN1, 0)
+    GPIO.output(IN2, 1)
+    GPIO.output(IN3, 1)
+    GPIO.output(IN4, 0)
+
+def right():
+    GPIO.output(IN1, 1)
+    GPIO.output(IN2, 0)
+    GPIO.output(IN3, 0)
+    GPIO.output(IN4, 1)
+
+
+# =========================
+# ULTRASONIC FUNCTION
+# =========================
+def get_distance():
+    GPIO.output(TRIG, False)
+    time.sleep(0.05)
+
+    GPIO.output(TRIG, True)
+    time.sleep(0.00001)
+    GPIO.output(TRIG, False)
+
+    pulse_start = time.time()
+    pulse_end = time.time()
+
+    timeout = time.time() + 1
+
+    while GPIO.input(ECHO) == 0:
+        pulse_start = time.time()
+        if time.time() > timeout:
+            return 999
+
+    while GPIO.input(ECHO) == 1:
+        pulse_end = time.time()
+        if time.time() > timeout:
+            return 999
+
+    pulse_duration = pulse_end - pulse_start
+    distance = pulse_duration * 17150
+    distance = round(distance, 2)
+
+    return distance
+
+
+# =========================
+# SERVO FUNCTIONS
+# =========================
+def unlock_door():
+    servo.ChangeDutyCycle(7.5)   # Adjust based on your servo
+    time.sleep(1)
+    servo.ChangeDutyCycle(0)
+
+def lock_door():
+    servo.ChangeDutyCycle(2.5)   # Adjust based on your servo
+    time.sleep(1)
+    servo.ChangeDutyCycle(0)
+
+
+# =========================
+# RFID ACCESS FUNCTION
+# =========================
+def check_rfid():
+    print("Waiting for RFID card...")
+    try:
+        tag_id, text = reader.read()
+        print("Card Detected:", tag_id)
+
+        if str(tag_id) == AUTHORIZED_TAG:
+            print("Authorized Access")
+            unlock_door()
+            time.sleep(3)
+            lock_door()
+        else:
+            print("Unauthorized Access")
+    except Exception as e:
+        print("RFID Error:", e)
+
+
+# =========================
+# CAMERA PATH DETECTION
+# =========================
+def process_frame(frame):
+    height, width, _ = frame.shape
+    roi = frame[height // 2:, :]
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, thresh = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)
+
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    direction = "STOP"
+
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        M = cv2.moments(largest)
+
+        if M["m00"] != 0:
+            cx = int(M["m10"] / M["m00"])
+
+            if cx < width * 0.4:
+                direction = "LEFT"
+            elif cx > width * 0.6:
+                direction = "RIGHT"
+            else:
+                direction = "FORWARD"
+
+            cv2.circle(roi, (cx, 50), 8, (0, 255, 0), -1)
+
+    cv2.putText(frame, f"Direction: {direction}", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
+    return frame, direction
+
+
+# =========================
+# MAIN ROBOT LOOP
+# =========================
+def main():
+    cap = cv2.VideoCapture(0)
+
+    print("Robot Started... Press 'q' to quit")
+
+    try:
+        while True:
+            distance = get_distance()
+            print("Distance:", distance, "cm")
+
+            if distance < 15:
+                print("Obstacle detected! Stopping robot.")
+                stop()
+                time.sleep(1)
+                continue
+
+            ret, frame = cap.read()
+            if not ret:
+                print("Camera not working")
+                break
+
+            frame, direction = process_frame(frame)
+
+            if direction == "FORWARD":
+                forward()
+            elif direction == "LEFT":
+                left()
+            elif direction == "RIGHT":
+                right()
+            else:
+                stop()
+
+            cv2.imshow("Campus Delivery Robot", frame)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                break
+
+            # Press 'r' to check RFID at destination
+            if key == ord('r'):
+                stop()
+                check_rfid()
+
+    except KeyboardInterrupt:
+        print("Program interrupted by user")
+
+    finally:
+        stop()
+        cap.release()
+        cv2.destroyAllWindows()
+        servo.stop()
+        motor_pwm_a.stop()
+        motor_pwm_b.stop()
+        GPIO.cleanup()
+
+
+if __name__ == "__main__":
+    main()
